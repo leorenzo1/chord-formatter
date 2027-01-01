@@ -1,0 +1,197 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Chord sheet formatter</title>
+<link rel="manifest" href="manifest.json">
+<link rel="apple-touch-icon" href="icon-192.png">
+<meta name="claude:search" content="A chord sheet formatter. Paste a song's chords and lyrics, give it a title, and build a lineup that downloads as a two-column Word document with red chords. Also a setlist or worship lineup maker.">
+<style>
+:root{--bg:#eef0f3;--panel:#fff;--ink:#17191d;--mute:#5d636d;--line:#c9ced6;--red:#d60000;color-scheme:light;box-sizing:border-box;padding:env(safe-area-inset-top,0) 0 env(safe-area-inset-bottom,0)}
+@media (prefers-color-scheme:dark){:root:not([data-theme=light]){--bg:#15171b;--panel:#1f2228;--ink:#eceef2;--mute:#9aa1ac;--line:#3a3f48;--red:#ff6b6b;color-scheme:dark}}
+:root[data-theme=dark]{--bg:#15171b;--panel:#1f2228;--ink:#eceef2;--mute:#9aa1ac;--line:#3a3f48;--red:#ff6b6b;color-scheme:dark}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.45 Arial,Helvetica,sans-serif}
+main{max-width:980px;margin:auto;padding:20px;display:grid;gap:18px;grid-template-columns:repeat(auto-fit,minmax(300px,1fr))}
+h1{font-size:22px;margin:0;grid-column:1/-1}
+section{min-width:0}
+input,textarea,button{font:inherit;color:var(--ink);background:var(--panel);border:1px solid var(--line);border-radius:4px;padding:9px}
+input,textarea{width:100%;margin-bottom:10px}
+textarea{height:300px;font-family:Consolas,Menlo,monospace;font-size:13px;white-space:pre}
+button{cursor:pointer}
+button.go{background:var(--ink);color:var(--panel);font-weight:bold}
+button:disabled{opacity:.4;cursor:default}
+label{display:block;color:var(--mute);margin-bottom:10px}
+label input{width:auto;margin:0 6px 0 0}
+#sheet{background:var(--panel);border:1px solid var(--line);padding:16px;min-height:200px;max-height:420px;overflow:auto;margin-bottom:10px;text-transform:uppercase;white-space:pre}
+#sheet div{min-height:1.3em;cursor:pointer}
+#sheet .chord{color:var(--red);text-transform:none}
+#sheet .title{font-weight:bold;cursor:default}
+li{margin-bottom:6px}
+li button{padding:2px 8px;margin-left:4px}
+p{color:var(--mute);margin:0 0 10px}
+</style>
+</head>
+<body>
+<main>
+<h1>Chord sheet formatter</h1>
+<section>
+  <input id="title" placeholder="Song title" aria-label="Song title">
+  <textarea id="raw" placeholder="Paste the chords and lyrics here" aria-label="Chords and lyrics"></textarea>
+  <label><input type="checkbox" id="align" checked>Re-align chords over lyrics (for pastes from chord websites)</label>
+  <button class="go" id="add">Add to lineup</button>
+</section>
+<section>
+  <p>Preview. Tap a line if it should switch between chord and lyric.</p>
+  <div id="sheet"></div>
+  <ol id="list"></ol>
+  <input id="name" placeholder="File name, e.g. 01_10_27_CARES_LINEUP" aria-label="File name">
+  <button class="go" id="save" disabled>Download Word file</button>
+  <p id="msg" role="status"></p>
+</section>
+</main>
+<script src="https://cdn.jsdelivr.net/npm/docx@8.5.0/build/index.umd.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+const CHORD = /^\(?[A-Ga-g](#|b|B)?((maj|min|dim|aug|sus|add|m|no)|[0-9+°]|b5|#5|b9|#9|\([^)]*\))*(\/[A-Ga-g](#|b|B)?)?\)?$/i;
+const EXTRA = /^([-|–,.:%]+|\(?\d?x\d?\)?|N\.?C\.?)$/i;
+const LABEL = /^(\s*(intro|outro|instrumental|interlude|adlib)\s*:)(.*)$/i;
+let songs = [], flips = {};
+try { songs = JSON.parse(localStorage.getItem('lineup')) || []; } catch (e) {}
+
+function isChordLine(s) {
+  const m = s.match(LABEL);
+  const t = (m ? m[3] : s).split(/[\s\-–|,]+|\.{2,}/).filter(x => x && !EXTRA.test(x));
+  return t.length > 0 && t.every(x => CHORD.test(x));
+}
+
+// mixed = the paste has lowercase letters, so a capital M7 really means major 7
+function fixChord(c, mixed) {
+  return c.split('/').map((part, i) => {
+    const m = part.match(/^(\(?)([a-g])(#|b)?(.*)$/i);
+    if (!m) return part;
+    let q = m[4];
+    if (mixed) q = q.replace(/^M(?=\d)/, 'maj');
+    return m[1] + m[2].toUpperCase() + (m[3] || '').toLowerCase() + q.toLowerCase();
+  }).join('/');
+}
+
+const ctx = document.createElement('canvas').getContext('2d');
+ctx.font = '16px Arial';
+const width = s => ctx.measureText(s).width;
+
+function buildChordLine(line, lyric, mixed) {
+  const m = line.match(LABEL);
+  const head = m ? m[1].toUpperCase() : '';
+  const body = m ? m[3] : line;
+  const fix = t => CHORD.test(t) ? fixChord(t, mixed) : t;
+  if (!lyric || m) return head + body.replace(/[^\s\-–|,]+/g, fix);
+  let out = '';
+  for (const hit of body.matchAll(/\S+/g)) {
+    const target = width(lyric.slice(0, hit.index).padEnd(hit.index).toUpperCase());
+    if (out) out += ' ';
+    while (width(out + ' ') <= target) out += ' ';
+    out += fix(hit[0]);
+  }
+  return out;
+}
+
+function format(raw) {
+  const lines = raw.replace(/\u00a0/g, ' ').replace(/\t/g, '    ').replace(/\s+$/, '').split(/\r?\n/).map(l => l.trimEnd());
+  const mixed = /[a-z]/.test(raw);
+  const kinds = lines.map((l, i) => flips[i] ?? isChordLine(l));
+  return lines.map((l, i) => {
+    if (!kinds[i]) return { chord: false, text: l.toUpperCase() };
+    const next = lines[i + 1];
+    const lyric = $('align').checked && next && !kinds[i + 1] && !next.trim().startsWith('[') ? next : '';
+    return { chord: true, text: buildChordLine(l, lyric, mixed) };
+  });
+}
+
+function preview() {
+  const box = $('sheet');
+  box.textContent = '';
+  const add = (text, cls) => {
+    const d = document.createElement('div');
+    d.textContent = text;
+    d.className = cls;
+    box.appendChild(d);
+    return d;
+  };
+  add($('title').value, 'title');
+  add('', '');
+  format($('raw').value).forEach((l, i) => {
+    add(l.text, l.chord ? 'chord' : '').onclick = () => { flips[i] = !l.chord; preview(); };
+  });
+}
+
+function showList() {
+  $('list').textContent = '';
+  songs.forEach((s, i) => {
+    const li = document.createElement('li');
+    li.textContent = s.title + ' ';
+    const btn = (label, fn) => {
+      const b = document.createElement('button');
+      b.textContent = label;
+      b.onclick = () => { fn(); showList(); };
+      li.appendChild(b);
+    };
+    if (i > 0) btn('Move up', () => songs.splice(i - 1, 2, songs[i], songs[i - 1]));
+    btn('Remove', () => songs.splice(i, 1));
+    $('list').appendChild(li);
+  });
+  $('save').disabled = !songs.length;
+  try { localStorage.setItem('lineup', JSON.stringify(songs)); } catch (e) {}
+}
+
+function buildDoc() {
+  const { Document, Packer, Paragraph, TextRun, ColumnBreak } = docx;
+  const para = (text, style = {}, before = []) => new Paragraph({
+    spacing: { after: 0, line: 240 },
+    children: [...before, new TextRun({ text, font: 'Arial', size: 24, ...style })]
+  });
+  const children = [];
+  songs.forEach((s, i) => {
+    children.push(para(s.title, { bold: true, allCaps: true }, i ? [new ColumnBreak()] : []), para(''));
+    s.lines.forEach(l => children.push(para(l.text, l.chord ? { color: 'FF0000' } : { allCaps: true })));
+  });
+  return Packer.toBlob(new Document({ sections: [{
+    properties: {
+      page: { size: { width: 12240, height: 15840 }, margin: { top: 720, right: 720, bottom: 720, left: 720 } },
+      column: { count: 2, space: 708 }
+    },
+    children
+  }] }));
+}
+
+$('raw').oninput = () => { flips = {}; preview(); };
+$('title').oninput = $('align').onchange = preview;
+$('add').onclick = () => {
+  const title = $('title').value.trim(), raw = $('raw').value;
+  if (!title || !raw.trim()) { $('msg').textContent = 'Add both a title and the chords first.'; return; }
+  songs.push({ title, lines: format(raw) });
+  $('title').value = $('raw').value = $('msg').textContent = '';
+  flips = {};
+  preview();
+  showList();
+};
+$('save').onclick = async () => {
+  try {
+    const filename = ($('name').value.trim() || 'LINEUP').replace(/[\\/:*?"<>|]/g, '_') + '.docx';
+    const link = document.createElement('a');
+    link.href = URL.createObjectURL(await buildDoc());
+    link.download = filename;
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(link.href), 10000);
+    $('msg').textContent = 'Downloaded ' + filename;
+  } catch (e) {
+    $('msg').textContent = 'The file couldn’t be made. Check your connection and reload.';
+  }
+};
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js');
+preview();
+showList();
+</script>
+</body>
+</html>
