@@ -26,7 +26,7 @@ label{display:block;color:var(--mute);margin-bottom:10px}
 label input{width:auto;margin:0 6px 0 0}
 #sheet{background:var(--panel);border:1px solid var(--line);padding:16px;min-height:200px;max-height:420px;overflow:auto;margin-bottom:10px;text-transform:uppercase;white-space:pre}
 #sheet div{min-height:1.3em;cursor:pointer}
-#sheet .chord{color:var(--red);text-transform:none}
+#sheet .chord{color:var(--chord,#ff0000);text-transform:none}
 #sheet .title{font-weight:bold;cursor:default}
 li{margin-bottom:6px}
 li button{padding:2px 8px;margin-left:4px}
@@ -40,6 +40,8 @@ p{color:var(--mute);margin:0 0 10px}
   <input id="title" placeholder="Song title" aria-label="Song title">
   <textarea id="raw" placeholder="Paste the chords and lyrics here" aria-label="Chords and lyrics"></textarea>
   <label><input type="checkbox" id="align" checked>Re-align chords over lyrics (for pastes from chord websites)</label>
+  <label>Transpose (semitones) <input type="number" id="shift" value="0" min="-11" max="11" style="width:80px"></label>
+  <label>Chord color <input type="color" id="color" value="#ff0000" style="width:60px;height:34px;padding:2px"></label>
   <button class="go" id="add">Add to lineup</button>
 </section>
 <section>
@@ -49,6 +51,11 @@ p{color:var(--mute);margin:0 0 10px}
   <input id="name" placeholder="File name, e.g. 01_10_27_CARES_LINEUP" aria-label="File name">
   <button class="go" id="save" disabled>Download Word file</button>
   <p id="msg" role="status"></p>
+</section>
+<section style="grid-column:1/-1">
+  <h2 style="font-size:17px">Song library</h2>
+  <input id="search" placeholder="Search your songs" aria-label="Search your songs">
+  <ul id="library"></ul>
 </section>
 </main>
 <script src="https://cdn.jsdelivr.net/npm/docx@8.5.0/build/index.umd.js"></script>
@@ -77,6 +84,19 @@ function fixChord(c, mixed) {
   }).join('/');
 }
 
+const SHARP = 'C C# D D# E F F# G G# A A# B'.split(' ');
+const FLAT = 'C Db D Eb E F Gb G Ab A Bb B'.split(' ');
+const ODD = { 'E#': 'F', 'B#': 'C', 'Fb': 'E', 'Cb': 'B' };
+function transpose(chord, steps) {
+  if (!steps) return chord;
+  return chord.replace(/(^\(?|\/)([A-G][#b]?)/g, (all, before, note) => {
+    const names = note[1] === 'b' ? FLAT : SHARP;
+    const n = ODD[note] || note;
+    const i = Math.max(SHARP.indexOf(n), FLAT.indexOf(n));
+    return before + names[((i + steps) % 12 + 12) % 12];
+  });
+}
+
 const ctx = document.createElement('canvas').getContext('2d');
 ctx.font = '16px Arial';
 const width = s => ctx.measureText(s).width;
@@ -85,7 +105,7 @@ function buildChordLine(line, lyric, mixed) {
   const m = line.match(LABEL);
   const head = m ? m[1].toUpperCase() : '';
   const body = m ? m[3] : line;
-  const fix = t => CHORD.test(t) ? fixChord(t, mixed) : t;
+  const fix = t => CHORD.test(t) ? transpose(fixChord(t, mixed), Number($('shift').value) || 0) : t;
   if (!lyric || m) return head + body.replace(/[^\s\-–|,]+/g, fix);
   let out = '';
   for (const hit of body.matchAll(/\S+/g)) {
@@ -154,7 +174,7 @@ function buildDoc() {
   const children = [];
   songs.forEach((s, i) => {
     children.push(para(s.title, { bold: true, allCaps: true }, i ? [new ColumnBreak()] : []), para(''));
-    s.lines.forEach(l => children.push(para(l.text, l.chord ? { color: 'FF0000' } : { allCaps: true })));
+    s.lines.forEach(l => children.push(para(l.text, l.chord ? { color: $('color').value.slice(1) } : { allCaps: true })));
   });
   return Packer.toBlob(new Document({ sections: [{
     properties: {
@@ -166,12 +186,66 @@ function buildDoc() {
 }
 
 $('raw').oninput = () => { flips = {}; preview(); };
-$('title').oninput = $('align').onchange = preview;
+$('title').oninput = $('align').onchange = $('shift').oninput = preview;
+
+let library = [];
+try { library = JSON.parse(localStorage.getItem('library')) || []; } catch (e) {}
+
+function showLibrary() {
+  const query = $('search').value.trim().toLowerCase();
+  $('library').textContent = '';
+  library.filter(s => s.title.toLowerCase().includes(query)).forEach(s => {
+    const li = document.createElement('li');
+    li.textContent = s.title + ' ';
+    const btn = (label, fn) => {
+      const b = document.createElement('button');
+      b.textContent = label;
+      b.onclick = fn;
+      li.appendChild(b);
+    };
+    btn('Open', () => {
+      $('title').value = s.title;
+      $('raw').value = s.raw;
+      $('align').checked = s.align;
+      $('shift').value = s.shift;
+      flips = { ...s.flips };
+      preview();
+      scrollTo(0, 0);
+    });
+    btn('Delete', () => {
+      if (li.dataset.sure) { library.splice(library.indexOf(s), 1); storeLibrary(); }
+      else { li.dataset.sure = 1; li.lastChild.textContent = 'Tap again to delete'; }
+    });
+    $('library').appendChild(li);
+  });
+}
+
+function storeLibrary() {
+  try { localStorage.setItem('library', JSON.stringify(library)); }
+  catch (e) { $('msg').textContent = 'The library couldn’t be saved on this device.'; }
+  showLibrary();
+}
+$('search').oninput = showLibrary;
+
+function setColor() {
+  document.documentElement.style.setProperty('--chord', $('color').value);
+  try { localStorage.setItem('color', $('color').value); } catch (e) {}
+}
+try { $('color').value = localStorage.getItem('color') || '#ff0000'; } catch (e) {}
+$('color').oninput = setColor;
+setColor();
+showLibrary();
 $('add').onclick = () => {
   const title = $('title').value.trim(), raw = $('raw').value;
   if (!title || !raw.trim()) { $('msg').textContent = 'Add both a title and the chords first.'; return; }
   songs.push({ title, lines: format(raw) });
+  const entry = { title, raw, flips, align: $('align').checked, shift: Number($('shift').value) || 0 };
+  const at = library.findIndex(s => s.title.toLowerCase() === title.toLowerCase());
+  if (at < 0) library.push(entry); else library[at] = entry;
+  library.sort((a, b) => a.title.localeCompare(b.title));
+  storeLibrary();
   $('title').value = $('raw').value = $('msg').textContent = '';
+  $('shift').value = 0;
   flips = {};
   preview();
   showList();
